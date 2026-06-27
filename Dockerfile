@@ -2,7 +2,7 @@ FROM node:22-alpine AS build
 
 WORKDIR /app
 
-ARG VITE_ADK_API_URL=https://venn-backend-gjugymwcdq-uc.a.run.app
+ARG VITE_ADK_API_URL
 ENV VITE_ADK_API_URL=${VITE_ADK_API_URL}
 
 COPY package*.json ./
