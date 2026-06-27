@@ -205,7 +205,7 @@ VITE_ADK_API_URL=http://127.0.0.1:8080
 
 ```bash
 # Terminal 1 — backend
-cd adk && ../. venv/bin/python main.py       # runs on :8080
+cd adk && ../.venv/bin/python main.py       # runs on :8080
 
 # Terminal 2 — frontend
 npm run dev                                  # runs on :5173
@@ -311,24 +311,176 @@ gcloud artifacts docker images delete \
 
 ---
 
+## 🔬 Technical deep-dive
+
+### How the orchestrator works
+
+`CouncilOrchestrator` is a custom ADK `BaseAgent`. The ADK framework calls
+`_run_async_impl(ctx)`, which:
+
+1. **Parses the request** from `ctx.user_content` — a JSON string containing
+   `question`, `memory`, `userContext[]`, and `agents[]` (name, seat, tone,
+   stance, line).
+2. **Runs the sequential debate** (see below).
+3. **Yields a single `Event`** with `invocation_id` and `branch` set from the
+   context (required by the Vertex Session Service for managed Agent Runtime).
+
+```python
+# adk/agent_council/orchestrator.py (simplified)
+
+class CouncilOrchestrator(BaseAgent):
+    async def _run_async_impl(self, ctx) -> AsyncGenerator[Event, None]:
+        request = parse_request(user_text(ctx))
+        result  = await self.deliberate(request)
+        result  = await self.add_audio(result, request)
+        yield Event(
+            author=self.name,
+            invocation_id=ctx.invocation_id,
+            branch=ctx.branch,
+            content=Content(role="model", parts=[Part(text=result.to_json())]),
+        )
+```
+
+### Sequential debate rounds
+
+Each round is **sequential** (not parallel) so every voice reads the running
+transcript and genuinely reacts to the previous speaker:
+
+```
+Round 1 — OPENING (White hat: facts and data)
+  for persona in council:
+      prompt = opening_prompt(persona, request, transcript_so_far)
+      line   = await speak(prompt)          # Gemini 3.5 Flash, thinking_budget=0
+      beats.append(Beat("Opening", persona.name, line))
+
+Round 2 — CLASH (Black hat: critique and risk)
+  for persona in council:
+      prompt = clash_prompt(persona, request, transcript_so_far)
+      line   = await speak(prompt)
+      beats.append(Beat("Rebuttal", persona.name, line))
+
+Verdict — MODERATOR (Blue hat: synthesis)
+  ruling = await moderate(moderator_prompt(request, transcript, names))
+  # returns JSON: { chairLine, decision, conditions, firstMove, flipRisk, alignment[] }
+```
+
+`thinking_budget=0` disables chain-of-thought on the short spoken lines. Without
+it, reasoning tokens consume the token budget and the model returns empty text.
+The moderator uses `max_output_tokens=1536` (needs room for the alignment array).
+
+### Persona + thinking-hat composition
+
+Built-in voices load from `counselors/personas/*.md` via `get_persona()`. The De
+Bono thinking-hat overlay is appended from `counselors/hats/*.md` via `get_hat()`.
+This produces a two-layer system prompt:
+
+```
+[persona card]          ← who the voice is, what it protects, its signature line
+---
+[thinking hat overlay]  ← what lens it uses this round (White = facts, Black = risk)
+---
+[situation]             ← the question, user context, and transcript so far
+```
+
+Wildcard seats skip the library and build directly from the payload fields.
+
+### TTS — per-voice audio
+
+After the debate text is complete, `add_audio()` runs TTS **in parallel** across
+all beats using `asyncio.gather`. Each voice maps to a Gemini TTS voice name:
+
+| Council voice | TTS voice | Delivery style |
+|---|---|---|
+| Mentor | Kore | calm, grounded, warm |
+| Sarcastic buddy | Puck | fast, dry, sarcastic |
+| 18-year-old you | Zephyr | young, bright, impatient |
+| Failed future you | Charon | low, regretful |
+| Millionaire you | Orus | confident, boardroom |
+| Scared parents | Leda | worried, protective |
+| Council chair | Kore | neutral, decisive |
+| Wildcard | Tone-matched | mapped from `tone` field |
+
+`synthesize_speech()` calls the Gemini TTS API, converts PCM audio
+(`audio/L16;rate=24000`) to WAV, and returns it as a base64 string. The frontend
+plays beats sequentially via the `Audio` API, waiting for `ended` before advancing
+to the next beat.
+
+### Backend API endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/apps/agent_council/users/{uid}/sessions/{sid}` | Create ADK session |
+| `POST` | `/run` | Run the council; returns `[Event]` array |
+| `POST` | `/transcribe` | Transcribe voice answer via Gemini multimodal |
+| `GET` | `/healthz` | Health check |
+
+`/run` is served by `get_fast_api_app()` from the ADK CLI and handles session
+state via SQLite (local) or the Vertex Session Service (Agent Engine).
+
+### Agent Engine (Vertex Agent Runtime)
+
+The same `agent.py` can be deployed to Vertex Agent Engine with one command:
+
+```bash
+adk deploy agent_engine \
+  --project $GOOGLE_CLOUD_PROJECT \
+  --region  $CLOUD_RUN_REGION \
+  --display_name "Venn Council" \
+  adk/agent_council
+```
+
+The Agent Engine uses `stream_query()` instead of `/run`. The key difference that
+required a fix: the managed session service enforces that every yielded `Event`
+carries `invocation_id` and `branch` — which a custom `BaseAgent` must set
+explicitly (the ADK's built-in `LlmAgent` does this automatically).
+
+### Frontend state machine
+
+The React app has five named screens managed by a single `screen` state:
+
+```
+profile  →  input  →  assembly  →  deliberating  →  verdict
+ (once)    (home)    (council       (audio +          (card)
+                      picker)       animations)
+```
+
+- **Profile** is shown once (or when "Edit profile" is clicked). Stored in
+  `localStorage` as `venn-profile-v1`; sent as `memory` on every run.
+- **Deliberating** drives the audio sequencer via a `useEffect` that watches
+  `[councilResult, isGenerating, sessionStarted, screen]`. The `runSequence()`
+  async loop shows each beat, plays its audio, waits for `ended`, then advances.
+- **`stripCouncilAudio`** removes base64 audio before writing to `localStorage`
+  to avoid bloating the stored state.
+
+---
+
 ## 💡 Key design decisions
 
-- **Sequential debate, not parallel**: each voice sees the running transcript so it
-  builds on and reacts to prior points, producing a fluid discussion rather than
-  isolated opinions.
-- **De Bono thinking hats per round**: openings use the White hat (facts), the
-  clash uses the Black hat (critique). The hats are in `counselors/hats/` and can
-  be swapped or extended.
-- **One contract, two runtimes**: the orchestrator runs as the Cloud Run ADK
-  backend *and* deploys unchanged to Vertex Agent Engine, satisfying both judging
-  requirements.
-- **`thinking_budget=0` on spoken lines**: keeps persona lines fast (~1s each)
-  without sacrificing quality; the moderator uses a larger budget.
+- **Sequential over parallel debate**: parallel fan-out is fast but every voice
+  answers the same prompt blind, so they converge on the same point in different
+  styles. Sequential lets each voice hear the previous speaker and genuinely react,
+  producing a fluid discussion at the cost of ~2× latency.
+- **De Bono thinking hats**: a structured creativity framework applied per-round.
+  White (facts) grounds openings; Black (risks) sharpens the clash. The hats live
+  in plain markdown and can be swapped without touching Python.
+- **One contract, two runtimes**: the orchestrator satisfies both the Cloud Run
+  judging requirement (FastAPI backend) and the Agent Runtime requirement (Vertex
+  Agent Engine) without any code change between them.
+- **`thinking_budget=0` for speed**: on Gemini 3 models, disabling chain-of-thought
+  on the short spoken lines drops per-line latency from ~8s to ~1s. The moderator
+  keeps its budget because the alignment array and structured JSON need more tokens.
 - **Demo-safety cache**: `adk/agent_council/demo_cache.json` holds a known-good
-  debate; set `COUNCIL_FORCE_CACHE=1` to replay it instantly on stage.
+  9-beat debate. Set `COUNCIL_FORCE_CACHE=1` to skip the model entirely and replay
+  it instantly on stage.
+- **Hardened moderator**: the moderator call retries once on failure (transient API
+  errors), uses `json.JSONDecoder().raw_decode()` to tolerate trailing text after
+  the JSON object, and fuzzy-matches alignment names (the model sometimes shortens
+  "Sarcastic buddy" → "Buddy").
 
 ---
 
 ## The team · Gemini Tokyo 2026
 
-Built in one day by Atul, Ayan, Shane, and Valerio.
+Built in one day by Atul, Ayan, Padmanabhan, Shane, and Valerio.
+
+![The Venn Team](presentation/versions_of_you.jpeg)
